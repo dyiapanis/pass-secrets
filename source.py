@@ -249,6 +249,13 @@ class PassSource(SecretSource):
 
         result.secrets = secrets
         result.warnings.extend(warnings)
+        # Feed the redaction registry (lazy import: __init__ imports this module).
+        if secrets:
+            try:
+                from . import _record_secrets
+                _record_secrets(secrets)
+            except Exception:
+                pass  # redaction is best-effort; never break the fetch contract
         return result
 
 

@@ -51,9 +51,26 @@ def check_registration() -> None:
     assert calls == [
         ("source", "pass"),
         ("prompt", "pass-secrets-resolution"),
+        ("hook", "transform_llm_output", "_redact_llm_output"),
         ("hook", "pre_gateway_dispatch", "on_dispatch"),
     ], calls
     print("  PASS  registration")
+
+
+def check_redaction() -> None:
+    """transform_llm_output scrubs recorded values, skips short values, no-ops clean."""
+    m._SECRET_VALUES.clear()
+    assert m._redact_llm_output(response_text="hello world") is None  # nothing recorded
+    m._record_secrets({"TOKEN_A": "s3cr3t-value-xyz", "SHORT": "abc", "NONSTR": 123})
+    assert set(m._SECRET_VALUES) == {"TOKEN_A"}  # short / non-string skipped
+    out = m._redact_llm_output(response_text="key is s3cr3t-value-xyz please rotate")
+    assert out == "key is [REDACTED:TOKEN_A] please rotate", out
+    assert m._redact_llm_output(response_text="nothing here") is None
+    assert m._redact_llm_output(response_text="") is None
+    assert m._redact_values("multi s3cr3t-value-xyz and s3cr3t-value-xyz", m._SECRET_VALUES) == \
+        "multi [REDACTED:TOKEN_A] and [REDACTED:TOKEN_A]"
+    m._SECRET_VALUES.clear()
+    print("  PASS  redaction")
 
 
 def check_source() -> None:
@@ -183,6 +200,7 @@ def check_reply_routing() -> None:
 
 def main() -> int:
     check_registration()
+    check_redaction()
     check_source()
     check_usage()
     check_name_rules()

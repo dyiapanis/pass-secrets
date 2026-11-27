@@ -85,6 +85,7 @@ The plugin also registers a conditional system-prompt note teaching agents where
 
 - **Reads your GPG-encrypted pass store** by shelling out to the `pass` binary per entry, with `GNUPGHOME` / `GPG_AGENT_INFO` preserved. If your GPG key prompts a passphrase, `gpg-agent` handles it — the plugin never prompts.
 - **Bulk injection:** everything in the configured subdirs becomes env vars. Configure narrowly (`subdirs:`) — don't point it at a store subdirectory containing material you wouldn't put in a process environment.
+- **Structural redaction (v1.2.0):** every resolved value ≥8 chars is registered and scrubbed from agent replies via a `transform_llm_output` hook (`hold_stream=True`), replaced with `[REDACTED:<NAME>]` before the reply is persisted or delivered. Exact-substring matching; shorter values are skipped (false-positive risk). Redaction is best-effort: if the hook fails, Hermes fails the turn closed, but tool outputs and child-process stdout are **not** scrubbed — only the model's final reply text.
 - **No network. Ever.** Pure local: subprocess + filesystem only.
 - **No protected env vars:** pass uses GPG agent, not an env-var bootstrap token.
 

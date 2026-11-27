@@ -29,9 +29,40 @@ Config in config.yaml:
 
 from __future__ import annotations
 
+from typing import Dict
+
 from . import chat
 from .chat import on_dispatch
 from .source import PassSource, _secrets_prompt_note
+
+# Resolved secret values (name -> plaintext) the source fetched this process.
+# transform_llm_output scrubs any of these out of replies before they are
+# persisted or delivered. Values shorter than _MIN_REDACT_LEN are skipped:
+# a short string is too likely to false-positive in normal prose.
+_SECRET_VALUES: Dict[str, str] = {}
+_MIN_REDACT_LEN = 8
+
+
+def _record_secrets(secrets: Dict[str, str]) -> None:
+    for name, value in (secrets or {}).items():
+        if isinstance(value, str) and len(value) >= _MIN_REDACT_LEN:
+            _SECRET_VALUES[name] = value
+
+
+def _redact_values(text: str, values=None) -> str:
+    """Replace any resolved secret value with [REDACTED:<NAME>] (exact substring)."""
+    values = _SECRET_VALUES if values is None else values
+    for name, value in values.items():
+        if value in text:
+            text = text.replace(value, "[REDACTED:" + name + "]")
+    return text
+
+
+def _redact_llm_output(response_text=None, **_kwargs):
+    if not response_text or not _SECRET_VALUES:
+        return None
+    out = _redact_values(response_text)
+    return out if out != response_text else None
 
 
 def register(ctx):
@@ -48,6 +79,7 @@ def register(ctx):
     )
     chat._get_setting = ctx.get_config
     chat._store_path = _pass_store_path()
+    ctx.register_hook("transform_llm_output", _redact_llm_output, hold_stream=True)
     ctx.register_hook("pre_gateway_dispatch", on_dispatch)
 
 
