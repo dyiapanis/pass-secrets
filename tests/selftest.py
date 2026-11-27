@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import os
 import pathlib
 import shutil
 import subprocess
@@ -41,6 +42,9 @@ def check_registration() -> None:
         def register_system_prompt_section(self, index, fn):
             calls.append(("prompt", index))
 
+        def register_tool(self, name, toolset, schema, handler, **_kwargs):
+            calls.append(("tool", name))
+
         def register_hook(self, name, cb, **_kwargs):
             calls.append(("hook", name, cb.__name__))
 
@@ -53,6 +57,7 @@ def check_registration() -> None:
         ("prompt", "pass-secrets-resolution"),
         ("hook", "transform_llm_output", "_redact_llm_output"),
         ("hook", "pre_gateway_dispatch", "on_dispatch"),
+        ("tool", "pass_run_env"),
     ], calls
     print("  PASS  registration")
 
@@ -82,13 +87,103 @@ def check_source() -> None:
     if not store.is_dir():
         print("  SKIP  source: no pass store at ~/.password-store")
         return
+    import tempfile
+    home = pathlib.Path(tempfile.mkdtemp())  # audit lines land here, not the real home
     result = m.PassSource().fetch(
-        {"store_path": str(store), "subdirs": ["shared"]}, pathlib.Path.home()
+        {"store_path": str(store), "subdirs": ["shared"]}, home
     )
     assert result.error is None, result.error
     assert isinstance(result.secrets, dict)
     assert all(k.isupper() for k in result.secrets), "non UPPER_SNAKE key leaked through"
+    globals()["_LAST_FETCH_SECRETS"] = result.secrets
+    globals()["_AUDIT_HOME"] = home
+    assert (home / "plugin-data" / "pass-secrets" / "audit.log").is_file()
     print(f"  PASS  source: {len(result.secrets)} entries under shared/")
+
+
+def check_audit() -> None:
+    """Audit lines: one per fetch, names only, never values."""
+    import tempfile
+
+    tmp = pathlib.Path(tempfile.mkdtemp())
+    src = sys.modules["ps_self.source"]  # _audit lives in source.py, not __init__
+    src._audit(tmp, "resolved", names=["B_TOKEN", "A_KEY"], warnings=1, ms=42)
+    src._audit(tmp, "store_missing", error="no store at /x")
+    lines = (tmp / "plugin-data" / "pass-secrets" / "audit.log").read_text().splitlines()
+    assert len(lines) == 2, lines
+    assert "event=resolved" in lines[0] and "entries=2" in lines[0], lines[0]
+    assert "warnings=1" in lines[0] and "ms=42" in lines[0], lines[0]
+    assert "names=A_KEY,B_TOKEN" in lines[0], lines[0]  # sorted
+    assert "event=store_missing" in lines[1] and "error=" in lines[1], lines[1]
+    # Live fetch must also have audited (check_source ran first) — and no value may appear.
+    audit_home = globals().get("_AUDIT_HOME")
+    if audit_home is None:
+        print("  SKIP  audit: no source fetch this run")
+        return
+    live = audit_home / "plugin-data" / "pass-secrets" / "audit.log"
+    assert live.is_file(), live
+    last = live.read_text().splitlines()[-1]
+    assert "event=resolved" in last, last
+    if globals().get("_LAST_FETCH_SECRETS"):
+        assert not any(v in last for v in _LAST_FETCH_SECRETS.values()), "VALUE LEAKED INTO AUDIT"
+    print("  PASS  audit")
+
+
+def check_prompt_note() -> None:
+    """Unattended fail-closed paragraph only in scheduled/single-query sessions."""
+    src = sys.modules["ps_self.source"]
+    original = (src._unattended_session, src._pass_enabled)
+    assert original[0]() is False  # no session context outside Hermes -> attended
+    setattr(src, "_pass_enabled", lambda: True)  # config gate is Hermes-side; force on
+    attended = src._secrets_prompt_note({})
+    setattr(src, "_unattended_session", lambda: True)
+    try:
+        unatt = src._secrets_prompt_note({})
+        assert "fail closed on missing secrets" in unatt, unatt[-200:]
+        assert unatt.startswith(attended) and len(unatt) > len(attended), (len(attended), len(unatt))
+    finally:
+        setattr(src, "_unattended_session", original[0])
+        setattr(src, "_pass_enabled", original[1])
+    print("  PASS  prompt note")
+
+
+def check_run_env() -> None:
+    """pass_run_env: validation, missing-name fail-fast, live resolution + injection."""
+    m._SECRET_VALUES.clear()
+    # validation
+    r = m._pass_run_env(names=[], command=["true"])
+    assert "names must be" in r["error"], r
+    r = m._pass_run_env(names=["A"], command="ls -la")  # shell string refused
+    assert "command must be" in r["error"], r
+    r = m._pass_run_env(names=["A"], command=["ls", 1])  # non-string argv element
+    assert "command must be" in r["error"], r
+    # missing name fails fast, lists the name, runs nothing
+    out = m._pass_run_env(names=["SELFTEST_DEFINITELY_MISSING_XYZ"], command=["true"])
+    assert "SELFTEST_DEFINITELY_MISSING_XYZ" in out.get("error", ""), out
+    # already-injected name: no pass lookup, value reaches the child env
+    os.environ["RUN_ENV_PROBE"] = "probe-value-for-runenv"
+    try:
+        out = m._pass_run_env(names=["RUN_ENV_PROBE"], command=["python3", "-c",
+                              "import os; print(os.environ.get('RUN_ENV_PROBE', ''))"])
+        assert out.get("returncode") == 0 and out.get("stdout").strip() == \
+            "probe-value-for-runenv", out
+        # and it does NOT leak into the audit log
+        audit_home = globals().get("_AUDIT_HOME")
+        if audit_home is not None:
+            log = (audit_home / "plugin-data" / "pass-secrets" / "audit.log")
+            text = log.read_text(encoding="utf-8") if log.is_file() else ""
+            assert "probe-value-for-runenv" not in text, "VALUE LEAKED INTO AUDIT"
+    finally:
+        os.environ.pop("RUN_ENV_PROBE", None)
+    # live pass-store resolution (needs the real store; skipped when absent)
+    secrets = globals().get("_LAST_FETCH_SECRETS")
+    if secrets:
+        name = sorted(secrets)[0]
+        out = m._pass_run_env(names=[name], command=["python3", "-c",
+                              "import os,sys; v=os.environ.get(sys.argv[1]);"
+                              "print('RESOLVED' if v else 'MISSING')", name])
+        assert out.get("returncode") == 0 and "RESOLVED" in out.get("stdout", ""), out
+    print("  PASS  run env")
 
 
 def check_usage() -> None:
@@ -202,6 +297,9 @@ def main() -> int:
     check_registration()
     check_redaction()
     check_source()
+    check_audit()
+    check_prompt_note()
+    check_run_env()
     check_usage()
     check_name_rules()
     check_injection_hint()

@@ -77,6 +77,25 @@ so list only people you would hand a shell to.
 Values are passed to `pass insert` on stdin and are never logged, never written
 to conversation state, and never echoed back.
 
+## Injecting into one command — `pass_run_env`
+
+Bulk injection puts resolved secrets into **every** child process for the whole
+process lifetime. When an agent needs a secret that is *not* in
+`terminal.env_passthrough` — a one-off credential, a key for a single script —
+it can call the `pass_run_env` tool instead:
+
+```json
+{"names": ["OPENWEATHER_API_KEY"], "command": ["python3", "fetch.py"]}
+```
+
+- Names already in the environment pass through unchanged; anything else resolves
+  live from the store (`shared/<NAME>`, then `<profile>/<NAME>`) at call time.
+- The resolved values are injected into **that one subprocess's environment
+  only** — no standing copies, no config change, nothing persists after the call.
+- Fail-fast: unresolved names abort the call with the missing names listed; the
+  command never runs half-resolved.
+- Each invocation appends an audit line (names only, never values).
+
 ## What you'll see in session prompts
 
 The plugin also registers a conditional system-prompt note teaching agents where secrets resolve from (declared names are injected into child process env; provider credentials are runtime-only by upstream design). It appears **only when `secrets.pass.enabled` is true** and the `pass` binary is resolvable — a disabled plugin contributes nothing to the prompt. The note is ~900 characters of the 4000-char prompt budget, no dynamic content.
@@ -86,6 +105,8 @@ The plugin also registers a conditional system-prompt note teaching agents where
 - **Reads your GPG-encrypted pass store** by shelling out to the `pass` binary per entry, with `GNUPGHOME` / `GPG_AGENT_INFO` preserved. If your GPG key prompts a passphrase, `gpg-agent` handles it — the plugin never prompts.
 - **Bulk injection:** everything in the configured subdirs becomes env vars. Configure narrowly (`subdirs:`) — don't point it at a store subdirectory containing material you wouldn't put in a process environment.
 - **Structural redaction (v1.2.0):** every resolved value ≥8 chars is registered and scrubbed from agent replies via a `transform_llm_output` hook (`hold_stream=True`), replaced with `[REDACTED:<NAME>]` before the reply is persisted or delivered. Exact-substring matching; shorter values are skipped (false-positive risk). Redaction is best-effort: if the hook fails, Hermes fails the turn closed, but tool outputs and child-process stdout are **not** scrubbed — only the model's final reply text.
+- **Fetch audit log (v1.3.0):** every fetch and every `pass_run_env` invocation appends one line to `<hermes home>/plugin-data/pass-secrets/audit.log` — timestamp, profile, event, entry count, warning count, duration, and the env-var **names** touched. Values are never written to the log. Best-effort: a logging failure never breaks a fetch.
+- **Unattended fail-fast (v1.3.0):** in scheduled or single-query sessions (`HERMES_CRON_SESSION` / `HERMES_SINGLE_QUERY_SESSION`), the prompt note adds a fail-closed paragraph: if a required secret is missing, the agent must stop and report which secret failed rather than improvising. The note text is instructions, not enforcement.
 - **No network. Ever.** Pure local: subprocess + filesystem only.
 - **No protected env vars:** pass uses GPG agent, not an env-var bootstrap token.
 

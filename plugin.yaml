@@ -1,6 +1,6 @@
 name: pass-secrets
-version: 1.2.0
-description: "pass (password-store) secret source — resolves secrets from a local GPG-encrypted store into environment variables at startup, and stores new secrets from chat with !secret."
+version: 1.3.0
+description: "pass (password-store) secret source — resolves secrets from a local GPG-encrypted store into environment variables at startup, stores new secrets from chat with !secret, and injects secrets into a single command's environment on demand (pass_run_env)."
 author: "D Yiapanis"
 kind: standalone
 platforms:
@@ -8,8 +8,9 @@ platforms:
   - linux
   - macos
 # Secret-source plugin: fetch() is invoked by the orchestrator (never by the
-# agent), so the agent-visible capability surface is empty by design.
-provides_tools: []
+# agent); agent-visible surface is exactly one tool (pass_run_env).
+provides_tools:
+- pass_run_env
 provides_hooks:
 - pre_gateway_dispatch
 - transform_llm_output

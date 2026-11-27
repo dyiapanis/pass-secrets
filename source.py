@@ -22,8 +22,9 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 try:
     from agent.secret_sources.base import (
@@ -103,6 +104,46 @@ def _pass_install_hint() -> str:
     return "install pass from https://www.passwordstore.org/"
 
 
+def _audit_profile(home_path: Path) -> str:
+    """Profile name for audit attribution (mirrors upstream registry logic)."""
+    resolved = Path(home_path)
+    if resolved.parent.name == "profiles" and resolved.name:
+        return resolved.name
+    for name in ("HERMES_PROFILE_NAME", "HERMES_PROFILE"):
+        value = os.environ.get(name, "").strip()
+        if value and value != "default":
+            return value
+    return "default"
+
+
+def _audit(home_path: Path, event: str, names: Optional[List[str]] = None,
+           warnings: int = 0, ms: Optional[int] = None, error: Optional[str] = None) -> None:
+    """Append one line per fetch to plugin-data/pass-secrets/audit.log.
+
+    Values are NEVER logged — env-var names only.
+    """
+    try:
+        d = Path(home_path) / "plugin-data" / "pass-secrets"
+        d.mkdir(parents=True, exist_ok=True)
+        parts = [
+            time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            f"profile={_audit_profile(home_path)}",
+            f"event={event}",
+            f"entries={len(names or [])}",
+            f"warnings={warnings}",
+        ]
+        if ms is not None:
+            parts.append(f"ms={ms}")
+        if error:
+            parts.append(f"error={error[:120]}")
+        if names:
+            parts.append("names=" + ",".join(sorted(names)))
+        with open(d / "audit.log", "a", encoding="utf-8") as fh:
+            fh.write(" ".join(parts) + "\n")
+    except Exception:
+        pass  # audit is best-effort; never break the fetch contract
+
+
 class PassSource(SecretSource):
     """pass (password-store) as a registered secret source.
 
@@ -153,6 +194,7 @@ class PassSource(SecretSource):
 
     def fetch(self, cfg: dict, home_path: Path) -> FetchResult:
         """Resolve secrets from pass. MUST NOT raise. MUST NOT prompt."""
+        started = time.monotonic()
         result = FetchResult()
         cfg = cfg if isinstance(cfg, dict) else {}
 
@@ -164,6 +206,7 @@ class PassSource(SecretSource):
                 f"Install with: {_pass_install_hint()} && pass init <GPG_KEY_ID>"
             )
             result.error_kind = ErrorKind.BINARY_MISSING
+            _audit(home_path, "binary_missing", error=result.error)
             return result
 
         result.binary_path = Path(pass_bin)
@@ -177,6 +220,7 @@ class PassSource(SecretSource):
                 f"Initialize with: pass init <GPG_KEY_ID>"
             )
             result.error_kind = ErrorKind.NOT_CONFIGURED
+            _audit(home_path, "store_missing", error=result.error)
             return result
 
         # Get subdirs to pull from
@@ -249,6 +293,8 @@ class PassSource(SecretSource):
 
         result.secrets = secrets
         result.warnings.extend(warnings)
+        _audit(home_path, "resolved", names=list(secrets), warnings=len(warnings),
+               ms=int((time.monotonic() - started) * 1000))
         # Feed the redaction registry (lazy import: __init__ imports this module).
         if secrets:
             try:
@@ -261,17 +307,40 @@ class PassSource(SecretSource):
 
 
 
-def _secrets_prompt_note(session_info=None) -> str:
-    """Rendered per session; empty string when the pass source is disabled or
-    absent (framework drops empty sections)."""
+def _pass_enabled() -> bool:
+    """pass source enabled in effective user config (False on load failure)."""
     try:
         from hermes_cli.config_effective import load_user_config_effective
         cfg = load_user_config_effective() or {}
         pass_cfg = (cfg.get("secrets", {}) or {}).get("pass", {})
-        if not (isinstance(pass_cfg, dict) and pass_cfg.get("enabled")):
-            return ""
+        return bool(isinstance(pass_cfg, dict) and pass_cfg.get("enabled"))
     except Exception:
+        return False
+
+
+def _unattended_session() -> bool:
+    """True in scheduled/ephemeral sessions (cron, single-query) — no human to ask."""
+    try:
+        from gateway.session_context import get_session_env
+        from utils import is_truthy_value
+        return any(is_truthy_value(get_session_env(name, ""))
+                   for name in ("HERMES_CRON_SESSION", "HERMES_SINGLE_QUERY_SESSION"))
+    except Exception:
+        return False
+
+
+_UNATTENDED_NOTE = """### Unattended: fail closed on missing secrets
+
+You are running UNATTENDED (scheduled or single-query session) — nobody can answer questions. If a task needs a secret that is absent from the environment, STOP immediately and report exactly which secret is missing. Never substitute a placeholder, work around it, retry a variant, or send partial output that depends on it."""
+
+
+def _secrets_prompt_note(session_info=None) -> str:
+    """Rendered per session; empty string when the pass source is disabled or
+    absent (framework drops empty sections)."""
+    if not _pass_enabled():
         return ""
+    if _unattended_session():
+        return _SECRETS_PROMPT_NOTE + "\n\n" + _UNATTENDED_NOTE
     return _SECRETS_PROMPT_NOTE
 
 
