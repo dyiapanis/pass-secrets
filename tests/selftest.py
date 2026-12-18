@@ -57,8 +57,9 @@ def check_registration() -> None:
         ("prompt", "pass-secrets-resolution"),
         ("hook", "transform_llm_output", "_redact_llm_output"),
         ("hook", "pre_gateway_dispatch", "on_dispatch"),
-        ("tool", "pass_run_env"),
     ], calls
+    assert callable(chat._get_setting)
+    assert callable(chat._store_path)
     print("  PASS  registration")
 
 
@@ -145,45 +146,6 @@ def check_prompt_note() -> None:
         setattr(src, "_unattended_session", original[0])
         setattr(src, "_pass_enabled", original[1])
     print("  PASS  prompt note")
-
-
-def check_run_env() -> None:
-    """pass_run_env: validation, missing-name fail-fast, live resolution + injection."""
-    m._SECRET_VALUES.clear()
-    # validation
-    r = m._pass_run_env(names=[], command=["true"])
-    assert "names must be" in r["error"], r
-    r = m._pass_run_env(names=["A"], command="ls -la")  # shell string refused
-    assert "command must be" in r["error"], r
-    r = m._pass_run_env(names=["A"], command=["ls", 1])  # non-string argv element
-    assert "command must be" in r["error"], r
-    # missing name fails fast, lists the name, runs nothing
-    out = m._pass_run_env(names=["SELFTEST_DEFINITELY_MISSING_XYZ"], command=["true"])
-    assert "SELFTEST_DEFINITELY_MISSING_XYZ" in out.get("error", ""), out
-    # already-injected name: no pass lookup, value reaches the child env
-    os.environ["RUN_ENV_PROBE"] = "probe-value-for-runenv"
-    try:
-        out = m._pass_run_env(names=["RUN_ENV_PROBE"], command=["python3", "-c",
-                              "import os; print(os.environ.get('RUN_ENV_PROBE', ''))"])
-        assert out.get("returncode") == 0 and out.get("stdout").strip() == \
-            "probe-value-for-runenv", out
-        # and it does NOT leak into the audit log
-        audit_home = globals().get("_AUDIT_HOME")
-        if audit_home is not None:
-            log = (audit_home / "plugin-data" / "pass-secrets" / "audit.log")
-            text = log.read_text(encoding="utf-8") if log.is_file() else ""
-            assert "probe-value-for-runenv" not in text, "VALUE LEAKED INTO AUDIT"
-    finally:
-        os.environ.pop("RUN_ENV_PROBE", None)
-    # live pass-store resolution (needs the real store; skipped when absent)
-    secrets = globals().get("_LAST_FETCH_SECRETS")
-    if secrets:
-        name = sorted(secrets)[0]
-        out = m._pass_run_env(names=[name], command=["python3", "-c",
-                              "import os,sys; v=os.environ.get(sys.argv[1]);"
-                              "print('RESOLVED' if v else 'MISSING')", name])
-        assert out.get("returncode") == 0 and "RESOLVED" in out.get("stdout", ""), out
-    print("  PASS  run env")
 
 
 def check_usage() -> None:
@@ -299,7 +261,6 @@ def main() -> int:
     check_source()
     check_audit()
     check_prompt_note()
-    check_run_env()
     check_usage()
     check_name_rules()
     check_injection_hint()
