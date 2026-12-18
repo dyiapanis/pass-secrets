@@ -67,9 +67,10 @@ def _valid(name: str) -> bool:
 
 def _insert(name: str, value: str) -> bool:
     env = dict(os.environ)
-    if _store_path:
+    store_path = _store_path() if callable(_store_path) else None
+    if store_path:
         # write to the store the source reads (secrets.pass.store_path)
-        env["PASSWORD_STORE_DIR"] = os.path.expanduser(_store_path)
+        env["PASSWORD_STORE_DIR"] = os.path.expanduser(store_path)
     p = subprocess.run(["pass", "insert", "-m", "-f", name], input=value + "\n",
                        capture_output=True, text=True, timeout=20, env=env)
     return p.returncode == 0
@@ -103,7 +104,9 @@ def _is_secret_command(text: str) -> bool:
 
 
 # Set by register(): reads plugins.entries.pass-secrets.settings.<key>, and the
-# store the source reads, so !secret writes where fetch() looks.
+# store the source reads, so !secret writes where fetch() looks. Both are
+# FUNCTIONS, evaluated per call, so the calling profile's settings are used,
+# not whichever profile registered last.
 _get_setting = None
 _store_path = None
 
@@ -126,7 +129,7 @@ def _sender_id(source) -> str:
 def _allowed(source) -> bool:
     """Only an explicitly listed <platform>:<user_id> may store. Empty = off."""
     sender = _sender_id(source)
-    if not sender or _get_setting is None:
+    if not sender or not callable(_get_setting):
         return False
     listed = _get_setting("chat_allowed_users", []) or []
     if not isinstance(listed, (list, tuple)):

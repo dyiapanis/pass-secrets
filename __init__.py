@@ -69,111 +69,45 @@ def _redact_llm_output(response_text=None, **_kwargs):
 
 
 # ---------------------------------------------------------------------------
-# Dynamic per-call env injection (tool)
+# Per-chat-call settings / store path resolution
 # ---------------------------------------------------------------------------
 
-_TOOL_MAX_OUTPUT = 10000
-_TOOL_MAX_TIMEOUT = 300
+
+def _plugin_setting(key: str, default=None):
+    """Read ``plugins.entries.pass-secrets.settings.<key>`` for the current profile.
+
+    ``register()`` is called once per profile load, so a bound ``ctx.get_config``
+    would leave the last-loaded profile owning a module-global. This reads the
+    effective config again on every call, which Hermes resolves for the
+    currently-running profile.
+    """
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.plugins_state import (
+        _nested_plugin_value, _plugin_relative_segments, _plugin_settings_entry)
+    entry = _plugin_settings_entry(load_config_readonly(), "pass-secrets")
+    if entry is None:
+        return default
+    segments = _plugin_relative_segments(key)
+    return _nested_plugin_value(entry.get("settings") or {}, segments, default)
 
 
-def _resolve_run_env(names) -> tuple:
-    """Resolve each name from env first, then the pass store. Returns (env, missing)."""
-    from .source import run_secret_cli, _audit_profile  # lazy: avoids cycles
-
-    env, missing = {}, []
-    pass_bin = shutil.which("pass") or ""
-    for name in names:
-        if os.environ.get(name):
-            continue  # already injected: nothing to resolve
-        resolved = None
-        for path in ("shared/" + name, _audit_profile(Path(".")) + "/" + name):
-            try:
-                proc = run_secret_cli([pass_bin, "show", "--", path],
-                                      allow_env=["GNUPGHOME", "GPG_AGENT_INFO",
-                                                 "DBUS_SESSION_BUS_ADDRESS"], timeout=10)
-            except RuntimeError:
-                continue
-            if proc.returncode == 0 and (proc.stdout or "").strip():
-                resolved = proc.stdout.strip()
-                break
-        if resolved:
-            env[name] = resolved
-        else:
-            missing.append(name)
-    return env, missing
-
-
-def _audit_home():
-    """Hermes home for audit attribution (HERMES_HOME is set in the runtime env)."""
-    return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
-
-
-def _pass_run_env(names=None, command=None, timeout=120, **_kwargs):
-    """Run `command` with `names` resolved into its env for THIS call only."""
-    import subprocess as _subprocess
-    from .source import _audit, _audit_profile  # lazy: avoids cycles
-
-    if not isinstance(names, list) or not names or \
-            not all(isinstance(n, str) and n and n.replace("_", "").isalnum() for n in names):
-        return {"error": "names must be a non-empty list of UPPER_SNAKE env names"}
-    if not isinstance(command, list) or not command or \
-            not all(isinstance(a, str) for a in command):
-        return {"error": "command must be a non-empty list of strings (no shell string)"}
+def _store_path():
+    """``secrets.pass.store_path`` for the currently-running profile, or ``None``."""
     try:
-        timeout = max(1, min(int(timeout), _TOOL_MAX_TIMEOUT))
-    except (TypeError, ValueError):
-        timeout = 120
-
-    env, missing = _resolve_run_env(names)
-    if missing:
-        return {"error": "unresolved secrets (not in env, not in pass store): "
-                + ", ".join(missing)
-                + " — add them to the store as shared/<NAME> or to terminal.env_passthrough"}
-    run_env = dict(os.environ)
-    run_env.update(env)
-    try:
-        proc = _subprocess.run(command, env=run_env, capture_output=True, text=True,
-                               timeout=timeout)
-    except _subprocess.TimeoutExpired:
-        return {"error": f"timed out after {timeout}s"}
-    except FileNotFoundError:
-        return {"error": f"command not found: {command[0]}"}
-    except Exception as exc:  # noqa: BLE001 — tool contract: return, never raise
-        return {"error": f"failed to run {command[0]}: {exc}"}
-    _audit(_audit_home(), "pass_run_env", names=list(env))
-    return {"returncode": proc.returncode,
-            "stdout": (proc.stdout or "")[:_TOOL_MAX_OUTPUT],
-            "stderr": (proc.stderr or "")[:_TOOL_MAX_OUTPUT]}
+        from hermes_cli.config import load_config_readonly
+        cfg = load_config_readonly().get("secrets", {}).get("pass", {}) or {}
+        return cfg.get("store_path") if isinstance(cfg, dict) else None
+    except Exception:
+        return None
 
 
-_PASS_RUN_ENV_SCHEMA = {
-    "type": "object",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "names": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Env var names (UPPER_SNAKE) to resolve into the command's environment. Already-injected names are passed through unchanged; others resolve live from the pass store (shared/<NAME>, then <profile>/<NAME>).",
-            },
-            "command": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Command as an argv list (no shell string), e.g. [\"python3\", \"script.py\"].",
-            },
-            "timeout": {
-                "type": "integer",
-                "description": "Seconds before the command is killed (1-300, default 120).",
-                "default": 120,
-            },
-        },
-        "required": ["names", "command"],
-    },
-}
+# ---------------------------------------------------------------------------
+# Plugin registration
+# ---------------------------------------------------------------------------
 
 
 def register(ctx):
-    """Wire both halves.
+    """Wire the secret source and chat lane.
 
     The framework re-pulls enabled secret sources immediately after discovery,
     so the source applies through the orchestrator with proper precedence and
@@ -184,25 +118,7 @@ def register(ctx):
         "pass-secrets-resolution",
         _secrets_prompt_note,
     )
-    chat._get_setting = ctx.get_config
-    chat._store_path = _pass_store_path()
+    chat._get_setting = _plugin_setting
+    chat._store_path = _store_path
     ctx.register_hook("transform_llm_output", _redact_llm_output, hold_stream=True)
     ctx.register_hook("pre_gateway_dispatch", on_dispatch)
-    ctx.register_tool(
-        name="pass_run_env",
-        toolset="pass-secrets",
-        schema=_PASS_RUN_ENV_SCHEMA,
-        handler=_pass_run_env,
-        description="Run a command with specific secrets injected into its environment for this call only (dynamic per-call env injection).",
-        emoji="🔑",
-    )
-
-
-def _pass_store_path():
-    """secrets.pass.store_path, so /secret writes to the store the source reads."""
-    try:
-        from hermes_cli.config import load_config
-        cfg = (load_config() or {}).get("secrets", {}).get("pass", {}) or {}
-        return cfg.get("store_path") if isinstance(cfg, dict) else None
-    except Exception:  # noqa: BLE001 — fall back to pass' own default store
-        return None
